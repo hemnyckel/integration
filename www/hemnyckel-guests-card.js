@@ -85,7 +85,15 @@ const SYMBOL_ICONS = {
 
 /* The integration's authenticated avatar view. Kept here because the card is
    part of the same integration; the bridge's entity carries only the person's
-   opaque id and avatar version. */
+   opaque id and avatar version.
+
+   The view requires authentication, and Home Assistant's HTTP auth accepts only
+   an `Authorization` header or a signed `?authSig=` path — an `<img>` can send
+   neither, and there is no session cookie for `/api/`. A plain `src` therefore
+   answers 401 on every render, and Home Assistant counts each 401 as a failed
+   login (with ip_ban_manager's threshold that is enough to ban the reader's
+   address). The card signs the path through `auth/sign_path` before it puts it
+   on the image, so the photo stays private and no request is ever unauthenticated. */
 const AVATAR_VIEW = "/api/hemnyckel/avatar";
 
 function sameOriginPhoto(attrs, fallbackId) {
@@ -322,6 +330,11 @@ class HemnyckelGuestsCard extends HTMLElement {
        the ten is picked. */
     this._fingerKey = null;
     this._fingerPick = { door: "", finger: "" };
+    /* Signed avatar paths, keyed by the unsigned path, and the signings still
+       in flight. Signing is a websocket round trip, so a photo is drawn a
+       moment after the row — never as an unauthenticated request. */
+    this._photoSignatures = new Map();
+    this._photoSigning = new Map();
   }
 
   setConfig(config) {
@@ -364,6 +377,9 @@ class HemnyckelGuestsCard extends HTMLElement {
       this._renderList();
       this._renderForm();
     }
+    /* A signature that failed while the connection was down is retried on the
+       next state update, without repainting the list. */
+    this._hydratePhotos(this.shadowRoot.getElementById("list"));
   }
 
   _configuredEntity() {
@@ -472,9 +488,12 @@ class HemnyckelGuestsCard extends HTMLElement {
        no image bytes are inlined and none are public. */
     const avatar = guest.avatar || this._avatarFor(guest);
     if (avatar.kind === "photo" && avatar.picture) {
-      return `<div class="avatar photo"><img src="${this._esc(
-        avatar.picture
-      )}" alt="" /></div>`;
+      const signed = this._signedPhoto(avatar.picture);
+      return `<div class="avatar photo"><img ${
+        signed
+          ? `src="${this._esc(signed)}"`
+          : `data-photo="${this._esc(avatar.picture)}"`
+      } alt="" /></div>`;
     }
     const color = avatar.color || avatarColor(avatar.id);
     if (avatar.kind === "symbol" && avatar.symbol) {
@@ -486,6 +505,70 @@ class HemnyckelGuestsCard extends HTMLElement {
     return `<div class="avatar" style="background:${this._esc(color)}">${this._esc(
       avatarInitials(guest.name)
     )}</div>`;
+  }
+
+  _signedPhoto(path) {
+    /* An avatar path that this card has already signed, or null while the
+       signature is being fetched. A signature is reused until shortly before
+       it expires. */
+    const now = Math.floor(Date.now() / 1000);
+    const hit = this._photoSignatures.get(path);
+    if (hit && hit.expires > now + 60) return hit.url;
+    this._signPhoto(path);
+    return null;
+  }
+
+  _signPhoto(path) {
+    /* Ask Home Assistant to sign the path for this session. The returned URL
+       carries `authSig`, which the HTTP auth middleware accepts for a GET — the
+       one way an `<img>` can load an authenticated view without sending a
+       wrong-login 401. */
+    const inFlight = this._photoSigning.get(path);
+    if (inFlight) return inFlight;
+    const hass = this._hass;
+    if (!hass || typeof hass.callWS !== "function") return Promise.resolve(null);
+    const expires = 3600;
+    const pending = hass
+      .callWS({ type: "auth/sign_path", path, expires })
+      .then((result) => {
+        const url = result && result.path;
+        if (!url) return null;
+        this._photoSignatures.set(path, {
+          url,
+          expires: Math.floor(Date.now() / 1000) + expires,
+        });
+        return url;
+      })
+      .catch(() => null)
+      .finally(() => {
+        this._photoSigning.delete(path);
+      });
+    this._photoSigning.set(path, pending);
+    return pending;
+  }
+
+  _hydratePhotos(root) {
+    /* Put each signed avatar on its image, and sign the ones still missing.
+       Rows are rendered synchronously, so this is the only place a photo
+       request is ever allowed to start. */
+    if (!root || typeof root.querySelectorAll !== "function") return;
+    const images = root.querySelectorAll("img[data-photo]");
+    if (!images) return;
+    for (const img of images) {
+      const path = img.getAttribute && img.getAttribute("data-photo");
+      if (!path) continue;
+      const signed = this._signedPhoto(path);
+      if (signed) {
+        img.src = signed;
+        if (img.removeAttribute) img.removeAttribute("data-photo");
+        continue;
+      }
+      this._signPhoto(path).then((url) => {
+        if (!url || !img) return;
+        img.src = url;
+        if (img.removeAttribute) img.removeAttribute("data-photo");
+      });
+    }
   }
 
   _buildGuests() {
@@ -918,6 +1001,7 @@ class HemnyckelGuestsCard extends HTMLElement {
     for (const guest of guests) {
       list.appendChild(this._guestRow(guest));
     }
+    this._hydratePhotos(list);
   }
 
   _guestRow(guest) {

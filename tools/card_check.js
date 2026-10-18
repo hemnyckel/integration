@@ -426,7 +426,7 @@ const absHtml = avatarCard._avatarHtml({ name: "Bo Absolut" });
 check(
   "an absolute picture is loaded from this origin, not another",
   absHtml.includes(
-    'src="/api/hemnyckel/avatar/2c518cea7a1b469081bcc4d8a423d2b9?v=5"'
+    'data-photo="/api/hemnyckel/avatar/2c518cea7a1b469081bcc4d8a423d2b9?v=5"'
   ),
   absHtml
 );
@@ -440,9 +440,14 @@ const noPictureHtml = avatarCard._avatarHtml({ name: "Bo Utan" });
 check(
   "a photo with no published picture is rebuilt from the person's id",
   noPictureHtml.includes(
-    'src="/api/hemnyckel/avatar/2c518cea7a1b469081bcc4d8a423d2b9?v=5"'
+    'data-photo="/api/hemnyckel/avatar/2c518cea7a1b469081bcc4d8a423d2b9?v=5"'
   ),
   noPictureHtml
+);
+check(
+  "a photo has no src until its path is signed",
+  boHtml.includes("data-photo=") && !boHtml.includes("src="),
+  boHtml
 );
 const unknownHtml = avatarCard._avatarHtml({ name: "Okänd Person" });
 check(
@@ -618,6 +623,58 @@ check(
     listCard._actionError.includes("Claes") &&
       listCard._actionError.includes("låset svarar inte"),
     listCard._actionError
+  );
+
+  // -- signed avatar paths ------------------------------------------------
+  // The avatar view requires auth, and an `<img>` cannot send a bearer token;
+  // signing the path is what keeps a render from answering 401 four times and
+  // getting the reader's address banned. The card must never emit a bare
+  // `src` for a photo, and must use the signed path once it has one.
+  const photoPath =
+    "/api/hemnyckel/avatar/2c518cea7a1b469081bcc4d8a423d2b9?v=5";
+  const signCalls = [];
+  avatarCard._hass.callWS = async (message) => {
+    signCalls.push(message);
+    return { path: `${message.path}&authSig=test` };
+  };
+  const signedPath = await avatarCard._signPhoto(photoPath);
+  check(
+    "a photo path is signed through auth/sign_path",
+    signCalls.length === 1 &&
+      signCalls[0].type === "auth/sign_path" &&
+      signCalls[0].path === photoPath &&
+      signCalls[0].expires > 0,
+    JSON.stringify(signCalls)
+  );
+  check(
+    "the signature is the image src",
+    signedPath === `${photoPath}&authSig=test` &&
+      avatarCard._avatarHtml({ name: "Bo" }).includes(
+        `src="${photoPath}&amp;authSig=test"`
+      ),
+    signedPath
+  );
+  check(
+    "a signed photo carries no data-photo",
+    !avatarCard._avatarHtml({ name: "Bo" }).includes("data-photo")
+  );
+
+  const failingCard = new global.__Card();
+  failingCard._hass = {
+    callWS: async () => {
+      throw new Error("nej");
+    },
+  };
+  check(
+    "a refused signature leaves the photo unrequested, not broken",
+    (await failingCard._signPhoto(photoPath)) === null &&
+      failingCard
+        ._avatarHtml({
+          name: "Bo",
+          id: "2c518cea7a1b469081bcc4d8a423d2b9",
+          avatar: { kind: "photo", picture: photoPath, id: "x" },
+        })
+        .includes("data-photo=")
   );
 
   if (failures) {

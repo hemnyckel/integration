@@ -44,6 +44,16 @@ variables, so it follows light and dark themes without configuration.
   a matter of editing the file.
 - After replacing the file, bump the resource URL (for example
   `/local/hemnyckel-guests-card.js?v=4`) so browsers fetch the new version.
+  A cached card is otherwise served for 31 days.
+- Avatars are loaded through Home Assistant's signed-path auth
+  (`auth/sign_path`), because an `<img>` cannot send a bearer token and the
+  avatar view requires authentication. A bare `src` on that view answers 401,
+  and Home Assistant counts every 401 as a failed login — enough for
+  ip_ban_manager to ban the reader's address. Never point an image at
+  `/api/hemnyckel/avatar/…` without signing it first.
+- The `tile` cards in the Åtkomst view do not set `show_entity_picture` for the
+  same reason: a tile card cannot sign the path. The photos are drawn by the
+  guests card instead.
 - The card is also mirrored in this repository, so improvements should go to
   `www/hemnyckel-guests-card.js` and be copied to Home Assistant, not the other way
   around.
