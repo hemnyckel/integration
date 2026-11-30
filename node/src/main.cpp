@@ -18,8 +18,11 @@
  */
 
 #include <Arduino.h>
+#include <ArduinoOTA.h>
+#include <ESPmDNS.h>
 #include <NimBLEDevice.h>
 #include <Preferences.h>
+#include <WiFi.h>
 #include <esp_random.h>
 #include <esp_system.h>
 
@@ -31,6 +34,7 @@
 #include <string.h>
 
 #include "node_config.h"
+#include "secrets.h"
 
 /* ------------------------------------------------------------------ */
 /* Identity                                                            */
@@ -289,6 +293,61 @@ static void print_identity(void) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Maintenance: BOOT held five seconds opens a WiFi window for OTA     */
+/* ------------------------------------------------------------------ */
+
+static const uint8_t kBootPin = 9;              // the only button on the board
+static const uint32_t kMaintenanceHold = 5000;  // how long it must be held
+static const uint32_t kMaintenanceWindow = 10UL * 60UL * 1000UL;
+
+static bool g_maintenance = false;
+
+static void start_maintenance(void) {
+    if (g_maintenance) return;
+    g_maintenance = true;
+
+    Serial.println("[ota] BOOT held - WiFi and OTA for ten minutes");
+    // The radio is shared: stop advertising so the transfer is not fighting a
+    // scanner, and so no phone can try to unlock mid-update.
+    NimBLEDevice::getAdvertising()->stop();
+
+    if (strlen(HEMNYCKEL_WIFI_SSID) == 0) {
+        Serial.println("[ota] no credentials in secrets.h - staying a BLE node");
+        g_maintenance = false;
+        NimBLEDevice::getAdvertising()->start();
+        return;
+    }
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setSleep(false);
+    WiFi.begin(HEMNYCKEL_WIFI_SSID, HEMNYCKEL_WIFI_PASS);
+    uint32_t start = millis();
+    while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) delay(200);
+    if (WiFi.status() != WL_CONNECTED) {
+        Serial.println("[ota] could not join the network - back to BLE");
+        g_maintenance = false;
+        NimBLEDevice::getAdvertising()->start();
+        return;
+    }
+
+    Serial.printf("[ota] %s at %s\n", g_name, WiFi.localIP().toString().c_str());
+    MDNS.begin(g_name);
+    ArduinoOTA.setHostname(g_name);
+    if (strlen(HEMNYCKEL_OTA_PASSWORD) > 0) {
+        ArduinoOTA.setPassword(HEMNYCKEL_OTA_PASSWORD);
+    }
+    ArduinoOTA.begin();
+
+    uint32_t until = millis() + kMaintenanceWindow;
+    while (millis() < until) {
+        ArduinoOTA.handle();
+        delay(10);
+    }
+    Serial.println("[ota] closing the window");
+    ESP.restart();
+}
+
+/* ------------------------------------------------------------------ */
 /* BLE                                                                */
 /* ------------------------------------------------------------------ */
 
@@ -351,6 +410,7 @@ class HelloCallbacks : public NimBLECharacteristicCallbacks {
 
 void setup() {
     Serial.begin(115200);
+    pinMode(kBootPin, INPUT_PULLUP);
     delay(400);
 
     Serial.println();
@@ -401,6 +461,20 @@ void setup() {
 }
 
 void loop() {
+    // BOOT is GPIO9; held five seconds while the node is running (not at reset,
+    // which would be the ROM's download mode) it opens a maintenance window.
+    static bool down = false;
+    static uint32_t since = 0;
+    bool pressed = digitalRead(kBootPin) == LOW;
+    if (pressed && !down) {
+        down = true;
+        since = millis();
+    } else if (!pressed) {
+        down = false;
+    } else if (!g_maintenance && millis() - since > kMaintenanceHold) {
+        start_maintenance();
+    }
+
     if (Serial.available()) {
         int c = Serial.read();
         if (c == 'i' || c == 'I') print_identity();

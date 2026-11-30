@@ -79,6 +79,21 @@ build_flags =
     -DHEMNYCKEL_LOCK_ENTITY=\"lock.kallardorren\"
 ```
 
+## Updating without a cable
+
+Hold **BOOT** for five seconds while the node is running. It stops
+advertising, joins the network in `src/secrets.h`, and runs ArduinoOTA for ten
+minutes — then restarts on its own. The button must be pressed while the node
+is up; holding it at power-on is the ROM's download mode, which is a different
+thing entirely.
+
+```sh
+pio run -e ota -t upload
+```
+
+The radio is shared, so BLE is paused for the whole window: no phone can unlock
+while the node is updating. That is the point.
+
 ## Not production yet
 
 The PoC generates its key on first boot and keeps it unencrypted in NVS. Before
