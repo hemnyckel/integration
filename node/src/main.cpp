@@ -389,8 +389,11 @@ void setup() {
     adv->addServiceUUID(SERVICE_UUID);
     adv->setScanResponse(true);
     adv->setMinPreferred(0x06);
-    adv->setMinInterval(32);
-    adv->setMaxInterval(64);
+    // 100–200 ms, not 20–40: a phone that has to average a few readings needs
+    // them within a fraction of a second, and nobody needs a node that shouts
+    // fifty times a second at its own door.
+    adv->setMinInterval(160);
+    adv->setMaxInterval(320);
     adv->start();
 
     print_identity();
