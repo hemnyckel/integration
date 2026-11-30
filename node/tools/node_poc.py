@@ -131,7 +131,6 @@ class Offer:
         )
         sig = device_key.sign(digest, ec.ECDSA(Prehashed(hashes.SHA256())))
         return {
-            "door": os.environ.get("HEMNYCKEL_LOCK_ENTITY", "lock.ytterdorren"),
             "device_id": device_id.decode(),
             "counter": self.counter,
             "node_epoch": self.epoch.hex(),
@@ -240,7 +239,14 @@ async def scan() -> int:
     return 0 if hits else 1
 
 
-async def run(address: str, node_pubkey: str, key_path: str) -> int:
+async def run(
+    address: str,
+    node_pubkey: str,
+    key_path: str,
+    relay: str | None = None,
+    token: str | None = None,
+    door: str = "front",
+) -> int:
     from bleak import BleakClient
 
     node_pub = pub_from_hex(node_pubkey)
@@ -271,9 +277,42 @@ async def run(address: str, node_pubkey: str, key_path: str) -> int:
     )
 
     body = offer.payload(device_id, client_nonce, device_key)
-    body["attest"] = None  # App Attest lands in P3/P5
-    print(json.dumps(body, indent=2))
+    body["attest"] = None  # App Attest lands in P5
+    body["door"] = door
+
+    if relay and token:
+        answer = post_json(
+            f"{relay.rstrip('/')}/api/proximity/unlock", token, body
+        )
+        print(json.dumps(answer, indent=2))
+    else:
+        print(json.dumps(body, indent=2))
     return 0
+
+
+def post_json(url: str, token: str, payload: dict) -> dict:
+    """POST with a bearer token, returning the JSON body or an error detail."""
+    import urllib.error
+    import urllib.request
+
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as err:
+        try:
+            detail = json.loads(err.read() or b"{}")
+        except ValueError:
+            detail = {}
+        return {"status": err.code, "detail": detail.get("detail")}
 
 
 # --------------------------------------------------------------------------
@@ -290,6 +329,9 @@ def main() -> int:
     r.add_argument("--address", required=True)
     r.add_argument("--node-pubkey", required=True, help="65-byte uncompressed point, hex")
     r.add_argument("--key", default="device.pem")
+    r.add_argument("--relay", help="relay base URL, e.g. http://172.16.110.119:8099")
+    r.add_argument("--token", help="this device's bearer token (from /api/pair)")
+    r.add_argument("--door", default="front", help="relay door id")
 
     args = ap.parse_args()
 
@@ -297,7 +339,9 @@ def main() -> int:
         return selftest()
     if args.cmd == "scan":
         return asyncio.run(scan())
-    return asyncio.run(run(args.address, args.node_pubkey, args.key))
+    return asyncio.run(
+        run(args.address, args.node_pubkey, args.key, args.relay, args.token, args.door)
+    )
 
 
 if __name__ == "__main__":

@@ -287,11 +287,31 @@ Install on the **inside** of the door, not outdoors.
 | **P0** | Firmware boots | Serial prints `door_id`, node public key, epoch, counter |
 | **P1** | Client fetches an offer | `tools/node_poc.py` connects, sends HELLO, verifies `node_sig` |
 | **P2** | Client signs | Client signs the payload; a local verifier accepts it |
-| **P3** | Relay endpoint | `/proximity/unlock` verifies both signatures + replay; **no unlock yet** |
+| **P3** | Relay endpoint | `/proximity/unlock` verifies both signatures + replay; **no unlock yet** | ✅ built (relay 0.10.22), verifies and answers `dry_run` |
 | **P4** | Real unlock | The back door opens; dry-run first with the door open |
 | **P5** | iOS app | Background reconnect, App Attest, same flow |
 
 P0–P2 need no changes to the relay or the app. P3 is the first relay work.
+
+### Proving the chain without the phone
+
+The PoC client can stand in for the app end to end: it fetches an offer over
+BLE, signs it with a P-256 key, and posts to the relay.
+
+```sh
+# register the node (owner token) and this client's key (device token)
+curl -X PUT -H "Authorization: Bearer $OWNER" \
+     -d '{"name":"HK-ed50","pubkey":"04…"}' http://relay:8099/api/nodes/front
+curl -X PUT -H "Authorization: Bearer $DEVICE" \
+     -d '{"pubkey":"04…"}' http://relay:8099/api/device/key
+
+# fetch, sign, post — the relay answers dry_run until proximity_enabled is on
+python3 node/tools/node_poc.py run \
+  --address <BLE-ADDR> --node-pubkey <NODE-PUBKEY> \
+  --relay http://relay:8099 --token "$DEVICE" --door front
+```
+
+`node_poc.py selftest` proves the same crypto with no hardware at all.
 
 ### Checking a node from Home Assistant
 
