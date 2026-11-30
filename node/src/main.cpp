@@ -49,7 +49,6 @@ static mbedtls_ecp_point g_pub;
 static uint8_t  g_door_id[8];
 static uint8_t  g_epoch[8];
 static uint32_t g_counter;
-static uint32_t g_counter_flushed;
 static char     g_name[20];
 
 static Preferences g_nvs;
@@ -141,8 +140,12 @@ static bool load_state(void) {
         g_nvs.putBytes("epoch", g_epoch, sizeof(g_epoch));
     }
 
-    g_counter = g_nvs.getUInt("counter", 0);
-    g_counter_flushed = g_counter;
+    // Written after every offer, so a clean reboot resumes at the last one.
+    // The jump covers a board that was cut mid-offer or flashed with an older
+    // firmware: without it a reboot re-offers counters the relay has already
+    // seen, and every one of them is refused as a replay.
+    g_counter = g_nvs.getUInt("counter", 0) + 16;
+    g_nvs.putUInt("counter", g_counter);
     return true;
 }
 
@@ -202,6 +205,9 @@ static uint8_t g_presence = 0xFF;  /* PoC: no sensor fitted yet */
 
 static void build_offer(const uint8_t *client_nonce, uint8_t *out, size_t *out_len) {
     g_counter++;
+    // Persist before signing: a crash between here and the notification must not
+    // let this counter be handed out twice.
+    g_nvs.putUInt("counter", g_counter);
 
     uint8_t node_nonce[16];
     esp_fill_random(node_nonce, sizeof(node_nonce));
@@ -249,11 +255,6 @@ static void build_offer(const uint8_t *client_nonce, uint8_t *out, size_t *out_l
     memcpy(out + n, der, der_len);   n += der_len;
 
     *out_len = n;
-
-    if (g_counter - g_counter_flushed >= 16) {
-        g_nvs.putUInt("counter", g_counter);
-        g_counter_flushed = g_counter;
-    }
 
     (void)client_nonce;  /* echoed only in the phone's payload, not here */
 }

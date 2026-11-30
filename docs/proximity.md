@@ -212,9 +212,12 @@ MTU is negotiated to ≥ 185 (iOS) so the offer fits in one notification.
 
 ### Counter
 
-`nvs_get_u32` at boot, increment per offer, write every 16th to spare the flash.
-A power cut can therefore repeat at most 15 counters — which the replay cache
-catches, since it also keys on `node_nonce`.
+Incremented and **written before the offer is signed**, so one counter can
+never be handed out twice. On boot the stored value is advanced by 16 before
+use: a board that was cut mid-offer — or flashed with an older firmware that
+only flushed every 16th counter — must not re-offer a counter the relay has
+already seen. The relay's replay cache is keyed on the counter, so a repeat is
+refused with `replay` and the door stays shut.
 
 ---
 
