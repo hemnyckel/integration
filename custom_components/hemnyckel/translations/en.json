@@ -290,6 +290,28 @@
         }
       }
     },
+    "proximity_offer": {
+      "name": "Fetch an offer from a door node",
+      "description": "Connects through a Bluetooth proxy, sends HELLO and reads the node's signed offer. Verifies the signature when you pass the node's public key. Unlocks nothing.",
+      "fields": {
+        "address": {
+          "name": "Bluetooth address",
+          "description": "The node's address. Leave out when only one node is in range."
+        },
+        "node_pubkey": {
+          "name": "Node public key",
+          "description": "65-byte hex, the key the node printed when it was provisioned."
+        },
+        "device_id": {
+          "name": "Device id",
+          "description": "What the node will see as the caller."
+        }
+      }
+    },
+    "proximity_nodes": {
+      "name": "List door nodes in range",
+      "description": "Shows which door nodes are advertising within reach of a Bluetooth proxy."
+    },
     "create_recurring_guest": {
       "name": "Create a recurring code",
       "description": "A person whose code never changes but is only valid inside weekly windows. Home Assistant writes the code when a window opens and clears it when it closes.",

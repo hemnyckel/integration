@@ -29,8 +29,10 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     entry: a household with two locks must not register the same URL twice.
     """
     from .mirror.avatar_view import async_register_avatar_view
+    from .proximity import async_setup_services as async_setup_proximity_services
 
     async_register_avatar_view(hass)
+    await async_setup_proximity_services(hass)
     return True
 
 
@@ -53,6 +55,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await coordinator.async_config_entry_first_refresh()
 
     await async_setup_mirror_services(hass)
+
+    from .proximity import async_setup_services as async_setup_proximity_services
+
+    await async_setup_proximity_services(hass)
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS_MIRROR)

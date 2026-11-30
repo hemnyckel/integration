@@ -290,6 +290,28 @@
         }
       }
     },
+    "proximity_offer": {
+      "name": "Hämta en offert från en dörrnod",
+      "description": "Ansluter via en Bluetooth-proxy, skickar HELLO och läser nodens signerade offert. Verifierar signaturen om du anger nodens publika nyckel. Öppnar ingenting.",
+      "fields": {
+        "address": {
+          "name": "Bluetooth-adress",
+          "description": "Nodens adress. Utelämna om bara en nod finns i räckvidd."
+        },
+        "node_pubkey": {
+          "name": "Nodens publika nyckel",
+          "description": "65 byte hex, den nyckel noden skrev ut vid provisioneringen."
+        },
+        "device_id": {
+          "name": "Enhets-id",
+          "description": "Vad noden ska se som anropare."
+        }
+      }
+    },
+    "proximity_nodes": {
+      "name": "Lista dörrnoder i räckvidd",
+      "description": "Visar vilka dörrnoder som annonserar inom räckhåll för en Bluetooth-proxy."
+    },
     "create_recurring_guest": {
       "name": "Skapa en återkommande kod",
       "description": "En person vars kod aldrig ändras men bara är giltig inom veckoscheman. Home Assistant skriver koden när ett fönster öppnar och rensar den när fönstret stänger.",

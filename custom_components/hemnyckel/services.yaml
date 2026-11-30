@@ -17,3 +17,5 @@ relabel_fingerprint:
 update_guest:
 revoke_guest_code:
 list_guests:
+proximity_offer:
+proximity_nodes:
