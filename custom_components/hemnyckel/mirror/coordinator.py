@@ -69,6 +69,7 @@ from .guests import (
     GUEST_USED,
     GUEST_WINDOW_CLOSE,
     GUEST_WINDOW_OPEN,
+    clear_plan,
     expired_slots,
     generate_code,
     is_expired,
@@ -525,16 +526,26 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_set_pin(slot, code)
 
     async def async_clear_slot(self, slot: int) -> None:
-        """Clear every credential in a slot on the lock and forget it locally.
+        """Clear the credentials a slot holds and forget it locally.
 
-        Both the PIN and the fingerprint template are cleared. Clearing only the
-        PIN used to leave the fingerprint template on the lock while Home
-        Assistant forgot it, and the lock then refused the next enrolment into
-        the "free" slot with a red blink (the bug this closes).
+        Only the credentials the slot table records are asked for. The Nimly
+        times out on a clear of something that is not there - ClearPINCode as
+        well as the vendor fingerprint command - and a clear that failed on the
+        empty half used to leave the guest record behind, so the app had
+        removed the code while Home Assistant kept the person.
+
+        A guest living in the slot is dropped with it: the catalogue must not
+        outlive the code it describes.
         """
-        await self._async_clear_pin(slot)
-        await self.async_clear_fingerprint(slot)
+        clear_pin, clear_fingerprint = clear_plan(self.slots.credentials(slot))
+        if clear_pin:
+            await self._async_clear_pin(slot)
+        if clear_fingerprint:
+            await self.async_clear_fingerprint(slot)
         self.slots.clear(slot)
+        if self.guests.pop(str(slot), None) is not None:
+            self._cancel_guest_timer(slot)
+            await self._async_save_guests()
         # The repairs that asked for a name point at a slot that no longer
         # holds anything.
         ir.async_delete_issue(self.hass, DOMAIN, self._issue_id(f"new_slot_{slot}"))
@@ -1270,13 +1281,17 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         The lock comes first: the guest record is only dropped once the code is
         really gone, so a failing clear cannot leave a lost record and a live
-        code behind.
+        code behind. A guest whose code has already been cleared by its own
+        window has nothing left to ask the lock for - a clear would only time
+        out - so the slot table decides.
         """
         guest = self.guests.get(str(slot))
-        await self._async_clear_pin(
-            slot,
-            journal={"action": reason, "name": (guest or {}).get("name")},
-        )
+        clear_pin, _clear_fingerprint = clear_plan(self.slots.credentials(slot))
+        if clear_pin:
+            await self._async_clear_pin(
+                slot,
+                journal={"action": reason, "name": (guest or {}).get("name")},
+            )
         revoked = self.guests.pop(str(slot), None)
         self._cancel_guest_timer(slot)
         await self._async_save_guests()

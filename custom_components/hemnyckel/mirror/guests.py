@@ -113,3 +113,16 @@ def expired_slots(guests: dict[str, dict[str, Any]], now: datetime) -> list[int]
         if until and is_expired(str(until), now):
             due.append((str(until), slot))
     return [slot for _until, slot in sorted(due)]
+
+
+def clear_plan(credentials: list[str] | tuple[str, ...] | set[str]) -> tuple[bool, bool]:
+    """Which credentials a clear should ask the lock to remove.
+
+    The Nimly times out when told to clear a credential the slot does not hold -
+    ``ClearPINCode`` and the vendor fingerprint command both expect something to
+    remove. Asking only for what the slot table records is what lets a clear of
+    an already-emptied guest slot succeed instead of failing halfway and leaving
+    the guest behind. Returns ``(clear_pin, clear_fingerprint)``.
+    """
+    present = {str(item) for item in credentials}
+    return ("pin" in present, "fingerprint" in present)

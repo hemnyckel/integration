@@ -107,7 +107,13 @@ async def async_fetch_offer(
     device_id: str = "ha-proximity",
 ) -> dict[str, Any]:
     """Connect through a Bluetooth proxy, do HELLO/OFFER, verify the offer."""
-    from bleak_retry_connector import BleakClientWithServiceInfo, establish_connection
+    # The client class was renamed in bleak-retry-connector 4.x (HA 2026.x);
+    # older installs still ship the previous name.
+    try:
+        from bleak_retry_connector import BleakClientWithServiceCache as _BleClient
+    except ImportError:  # pragma: no cover - older bleak-retry-connector
+        from bleak_retry_connector import BleakClientWithServiceInfo as _BleClient
+    from bleak_retry_connector import establish_connection
 
     device = _find_node(hass, address)
     client_nonce = os.urandom(16)
@@ -120,18 +126,26 @@ async def async_fetch_offer(
         if not received.done():
             received.set_result(bytes(data))
 
-    client = await establish_connection(
-        BleakClientWithServiceInfo,
-        device,
-        device.name or "hemnyckel-node",
-        max_attempts=3,
-    )
+    try:
+        client = await establish_connection(
+            _BleClient,
+            device,
+            device.name or "hemnyckel-node",
+            max_attempts=3,
+        )
+    except Exception as err:  # noqa: BLE001 - surface the reason to the caller
+        raise ServiceValidationError(
+            f"could not connect to {device.address} through a proxy: {err}"
+        ) from err
+
     try:
         await client.start_notify(OFFER_UUID, _on_offer)
         await client.write_gatt_char(HELLO_UUID, frame, response=True)
         blob = await asyncio.wait_for(received, timeout=10)
     except TimeoutError as err:
         raise ServiceValidationError("the node accepted HELLO but sent no offer") from err
+    except Exception as err:  # noqa: BLE001 - surface the reason to the caller
+        raise ServiceValidationError(f"the exchange failed: {err}") from err
     finally:
         try:
             await client.disconnect()
