@@ -1,2 +1,10 @@
 # Exact values that are safe to ship. One per line, everything else is rejected by
 # tools/check_pii.py. Add a value only when it is provably public and intentional.
+
+# Protocol identifiers Hemnyckel defines itself: 0x48454d4e spells "HEMN".
+48454d4e-594b-4c4b-8000-000000000001
+48454d4e-594b-4c4b-8000-000000000002
+48454d4e-594b-4c4b-8000-000000000003
+
+# Test fixture door id for the proximity tests - never a real node.
+ed506b18f77420db
