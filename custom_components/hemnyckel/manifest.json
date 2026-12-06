@@ -9,12 +9,12 @@
     "@c14ym0re"
   ],
   "config_flow": true,
+  "dependencies": [
+    "http"
+  ],
   "documentation": "https://github.com/hemnyckel/integration",
   "integration_type": "hub",
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/hemnyckel/integration/issues",
-  "version": "2.5.0",
-  "dependencies": [
-    "http"
-  ]
+  "version": "2.5.0"
 }
