@@ -12,7 +12,7 @@ Home Assistant is down at the end, the clear happens when it comes back.
 from __future__ import annotations
 
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 CODE_LENGTH = 6
@@ -76,6 +76,22 @@ def is_expired(until: str | None, now: datetime) -> bool:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed <= now
+
+
+def next_guest_check(
+    until: str | None, boundary: datetime | None, now: datetime, *, retry: bool,
+) -> datetime | None:
+    """Choose one timer for the next window edge, expiry or failed write."""
+    normalized = normalize_until(until)
+    expiry = datetime.fromisoformat(normalized) if normalized else None
+    if retry:
+        retry_at = now + timedelta(minutes=1)
+        if expiry is not None and expiry <= now:
+            return retry_at
+        boundary = min(boundary, retry_at) if boundary is not None else retry_at
+    if expiry is None:
+        return boundary
+    return min(expiry, boundary) if boundary is not None else expiry
 
 
 def code_owner(guests: dict[str, dict[str, Any]], code: str) -> int | None:

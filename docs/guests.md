@@ -81,6 +81,9 @@ schedule:
 Edit them with `hemnyckel.update_guest` (or the card): the change takes effect
 immediately — a window that just opened writes the code, one that just closed
 clears it. `paused: true` clears the code and stops the schedule until resumed.
+An `until` deadline takes precedence, even inside a window or while paused. If
+the lock cannot clear the code at expiry, Home Assistant retries and will not
+write that guest's PIN again.
 
 ## What the lock knows
 

@@ -180,6 +180,8 @@ REVOKE_GUEST_SCHEMA = vol.Schema(
     {
         vol.Required("slot"): vol.Coerce(int),
         vol.Optional("entry_id"): cv.string,
+        vol.Optional("expected_name"): cv.string,
+        vol.Optional("created_before"): cv.string,
     }
 )
 
@@ -431,7 +433,11 @@ async def async_setup_services(hass: HomeAssistant) -> None:
             return {"error": "no matching mirror"}
         results: dict[str, Any] = {}
         for coord in coordinators:
-            results[coord.entry.entry_id] = await coord.async_revoke_guest(slot)
+            results[coord.entry.entry_id] = await coord.async_revoke_guest(
+                slot,
+                expected_name=call.data.get("expected_name"),
+                created_before=call.data.get("created_before"),
+            )
         return results
 
     async def _async_handle_list_guests(call: ServiceCall) -> dict[str, Any]:

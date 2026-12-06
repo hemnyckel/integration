@@ -21,6 +21,7 @@ import re
 import time
 from collections.abc import Callable
 from datetime import timedelta
+from functools import wraps
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -73,6 +74,7 @@ from .guests import (
     expired_slots,
     generate_code,
     is_expired,
+    next_guest_check,
     normalize_until,
     pick_slot,
     valid_code,
@@ -96,6 +98,16 @@ _LOGGER = logging.getLogger(__name__)
 
 # Seconds between opportunistic facts reads right after the lock was awake.
 FACTS_MIN_INTERVAL = 300
+
+
+def _serialize_guest_change(method):
+    """Keep a timer or delayed clear from racing a write to the same lock."""
+    @wraps(method)
+    async def run(self, *args, **kwargs):
+        async with self._guest_lock:
+            return await method(self, *args, **kwargs)
+
+    return run
 
 
 class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -128,6 +140,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ".hemnyckel", f"journal_{entry.entry_id}.jsonl"
         )
         self._journal_lock = asyncio.Lock()
+        self._guest_lock = asyncio.Lock()
         self.guests: dict[str, dict[str, Any]] = {}
         self._guest_unsubs: dict[str, Callable[[], None]] = {}
         self.zha: ZhaLink | None = None
@@ -200,12 +213,15 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_health()
 
     async def async_shutdown(self) -> None:
+        self._started = False
+        for cancel in self._guest_unsubs.values():
+            cancel()
+        self._guest_unsubs.clear()
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
         if self.zha is not None:
             self.zha.detach()
-        self._started = False
 
     # -- device naming ------------------------------------------------------
 
@@ -521,10 +537,12 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             break
         return None
 
+    @_serialize_guest_change
     async def async_set_slot_pin(self, slot: int, code: str) -> None:
         """Write a PIN to a slot on the real lock (config UI and service path)."""
         await self._async_set_pin(slot, code)
 
+    @_serialize_guest_change
     async def async_clear_slot(self, slot: int) -> None:
         """Clear the credentials a slot holds and forget it locally.
 
@@ -613,6 +631,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._publish_snapshot()
         return {"slot": slot, "finger": new_label}
 
+    @_serialize_guest_change
     async def async_wipe_credentials(
         self, *, dry_run: bool, confirm: str | None
     ) -> dict[str, Any]:
@@ -696,7 +715,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if dry_run:
                 continue
             try:
-                await self.async_revoke_guest(int(key))
+                await self._async_revoke_guest(int(key), reason=GUEST_REVOKED)
             except Exception as err:  # noqa: BLE001
                 report["errors"].append(f"guest {key}: {err}")
 
@@ -923,6 +942,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             },
         )
 
+    @_serialize_guest_change
     async def async_apply_guest_code(self, slot: int, code: str) -> None:
         """Write a new value for a guest's code into the lock and the catalog.
 
@@ -932,6 +952,8 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         guest = self.guests.get(str(slot))
         if not isinstance(guest, dict):
             raise RuntimeError(f"no guest in slot {slot}")
+        if guest.get("revoking") or is_expired(guest.get("until"), dt_util.utcnow()):
+            raise RuntimeError("the guest has expired or is being revoked")
         await self._async_set_pin(
             slot,
             code,
@@ -941,6 +963,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._async_save_guests()
         self._publish_snapshot()
 
+    @_serialize_guest_change
     async def async_create_guest(
         self,
         name: str,
@@ -973,6 +996,8 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             one_time = False
         elif until and normalized_until is None:
             raise RuntimeError("until is not a valid ISO timestamp")
+        if is_expired(normalized_until, dt_util.utcnow()):
+            raise RuntimeError("until must be in the future")
         if slot is None:
             occupied = {s for s, _data in self.slots.items() if self.slots.occupied(s)}
             occupied |= {int(key) for key in self.guests if str(key).isdigit()}
@@ -1016,8 +1041,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             record["code"] = code_text
         self.guests[str(slot)] = record
         await self._async_save_guests()
-        if normalized_until:
-            self._schedule_guest_expiry(slot, normalized_until)
+        self._schedule_guest_check(slot)
         self._publish_snapshot()
         _LOGGER.info(
             "Guest code created on slot %s (%s)",
@@ -1033,6 +1057,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "permanent": bool(permanent),
         }
 
+    @_serialize_guest_change
     async def async_create_recurring_guest(
         self,
         name: str,
@@ -1062,6 +1087,8 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         normalized_until = normalize_until(until) if until else None
         if until and normalized_until is None:
             raise RuntimeError("until is not a valid ISO timestamp")
+        if is_expired(normalized_until, dt_util.utcnow()):
+            raise RuntimeError("until must be in the future")
         if slot is None:
             occupied = {s for s, _data in self.slots.items() if self.slots.occupied(s)}
             occupied |= {int(key) for key in self.guests if str(key).isdigit()}
@@ -1087,8 +1114,16 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         }
         self.slots.set_name(slot, clean_name)
         await self._async_save_guests()
-        await self._apply_guest_state(slot)
-        self._schedule_guest_boundary(slot)
+        try:
+            await self._apply_guest_state(slot)
+        except RuntimeError:
+            # A caller that received a failure must never get a late PIN write.
+            self.guests[str(slot)]["paused"] = True
+            await self._async_save_guests()
+            self._schedule_guest_check(slot)
+            self._publish_snapshot()
+            raise
+        self._schedule_guest_check(slot)
         self._publish_snapshot()
         row = self.guest_rows().get(str(slot), {})
         _LOGGER.info(
@@ -1103,12 +1138,20 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "in_window": bool(row.get("in_window")),
         }
 
+    @_serialize_guest_change
     async def async_update_guest(self, slot: int, changes: dict[str, Any]) -> dict[str, Any]:
         """Change a guest's name, code, schedule, pause or expiry in one go."""
         key = str(slot)
         guest = self.guests.get(key)
         if guest is None:
             raise RuntimeError(f"no guest on slot {slot}")
+        until = guest.get("until")
+        if "until" in changes:
+            until = normalize_until(changes["until"])
+            if changes["until"] and until is None:
+                raise RuntimeError("until is not a valid ISO timestamp")
+        if guest.get("revoking") or is_expired(guest.get("until"), dt_util.utcnow()):
+            raise RuntimeError("the guest has expired or is being revoked")
         if "name" in changes:
             clean = str(changes.get("name") or "").strip()
             if not clean:
@@ -1120,7 +1163,7 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not valid_code(code_text):
                 raise RuntimeError("the code must be 4-8 digits")
             guest["code"] = code_text
-            if "pin" in self.slots.credentials(slot):
+            if "pin" in self.slots.credentials(slot) and not is_expired(until, dt_util.utcnow()):
                 await self._async_set_pin(
                     slot,
                     code_text,
@@ -1146,17 +1189,11 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if "paused" in changes:
             guest["paused"] = bool(changes.get("paused"))
         if "until" in changes:
-            normalized = normalize_until(changes.get("until"))
-            guest["until"] = normalized
+            guest["until"] = until
         await self._async_save_guests()
-        await self._apply_guest_state(slot)
-        self._schedule_guest_boundary(slot)
+        await self._async_check_guest(slot, raise_on_error=True)
         self._publish_snapshot()
         return {"slot": slot, "guest": dict(guest)}
-
-    def _guest_boundary_active(self, guest: dict[str, Any]) -> bool:
-        """Whether a guest needs boundary timers (recurring and not paused)."""
-        return guest.get("kind") == "recurring" and not guest.get("paused")
 
     async def _apply_guest_state(self, slot: int, now: Any = None) -> None:
         """Make the lock match the schedule right now.
@@ -1173,7 +1210,11 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return
         windows = guest.get("schedule") or []
         current = now or dt_util.now()
-        open_now = bool(windows) and not guest.get("paused") and in_window(windows, current)
+        open_now = (
+            bool(windows) and not guest.get("paused")
+            and not is_expired(guest.get("until"), current)
+            and in_window(windows, current)
+        )
         has_pin = "pin" in self.slots.credentials(slot)
         if open_now and not has_pin:
             code_text = str(guest.get("code") or "")
@@ -1199,30 +1240,46 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 },
             )
 
-    async def _async_guest_boundary(self, slot: int) -> None:
-        """A window edge arrived: apply the new state and arm the next edge."""
-        await self._apply_guest_state(slot)
-        self._schedule_guest_boundary(slot)
+    async def _async_check_guest(self, slot: int, *, raise_on_error: bool = False) -> None:
+        """Expiry takes precedence over any weekly window, including on restart."""
+        guest = self.guests.get(str(slot))
+        if guest is None:
+            return
+        try:
+            now = dt_util.now()
+            if guest.get("revoking"):
+                await self._async_revoke_guest(slot, reason=GUEST_REVOKED)
+            elif is_expired(guest.get("until"), now):
+                await self._async_revoke_guest(slot, reason=GUEST_EXPIRED)
+            else:
+                await self._apply_guest_state(slot, now)
+                self._schedule_guest_check(slot)
+        except RuntimeError as err:
+            self._schedule_guest_check(slot, retry=True)
+            if raise_on_error:
+                raise
+            _LOGGER.warning("Guest slot %s could not be reconciled; will retry: %s", slot, err)
 
-    def _schedule_guest_boundary(self, slot: int) -> None:
-        """Arm a timer for the next window edge; a missed one fires at startup."""
+    def _schedule_guest_check(self, slot: int, *, retry: bool = False) -> None:
         self._cancel_guest_timer(slot)
         guest = self.guests.get(str(slot))
-        if guest is None or not self._guest_boundary_active(guest):
+        if not self._started or guest is None:
             return
-        windows = guest.get("schedule") or []
-        upcoming = next_boundary(windows, dt_util.now())
+        now = dt_util.now()
+        boundary = None
+        if guest.get("kind") == "recurring" and not guest.get("paused"):
+            boundary = next_boundary(guest.get("schedule") or [], now)
+        upcoming = next_guest_check(guest.get("until"), boundary, now, retry=retry)
         if upcoming is None:
             return
-        delay = (upcoming - dt_util.utcnow()).total_seconds()
-        if delay <= 0:
-            self.hass.async_create_task(self._async_guest_boundary(slot))
-            return
 
-        async def _edge(_now: Any = None, guest_slot: int = slot) -> None:
-            await self._async_guest_boundary(guest_slot)
+        async def _check(_now: Any) -> None:
+            async with self._guest_lock:
+                if self._started and self.guests.get(str(slot)) is guest:
+                    await self._async_check_guest(slot)
 
-        self._guest_unsubs[str(slot)] = async_call_later(self.hass, delay, _edge)
+        delay = max(0.0, (upcoming - dt_util.utcnow()).total_seconds())
+        self._guest_unsubs[str(slot)] = async_call_later(self.hass, delay, _check)
 
     def guest_rows(self) -> dict[str, dict[str, Any]]:
         """Every stored guest with its live state, keyed by slot (for entities)."""
@@ -1250,14 +1307,15 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 row["summary"] = schedule_describe(windows)
                 row["paused"] = bool(guest.get("paused"))
                 row["until"] = guest.get("until")
+                expired = is_expired(guest.get("until"), now)
                 row["in_window"] = bool(
-                    windows and not guest.get("paused") and in_window(windows, now)
+                    not expired and windows and not guest.get("paused") and in_window(windows, now)
                 )
-                if guest.get("paused"):
-                    row["state"] = "paused"
-                elif is_expired(guest.get("until"), now):
+                if expired:
                     # Past its end date the window no longer matters.
                     row["state"] = "expired"
+                elif guest.get("paused"):
+                    row["state"] = "paused"
                 else:
                     row["state"] = "active" if row["in_window"] else "outside"
             elif kind == "permanent":
@@ -1274,9 +1332,41 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             rows[str(key)] = row
         return rows
 
+    @_serialize_guest_change
     async def async_revoke_guest(
-        self, slot: int, *, reason: str = GUEST_REVOKED
+        self, slot: int, *, reason: str = GUEST_REVOKED,
+        expected_name: str | None = None, created_before: str | None = None,
     ) -> dict[str, Any]:
+        """Revoke now, or verify that a delayed request still targets this guest."""
+        if (expected_name is None) != (created_before is None):
+            raise RuntimeError("expected_name and created_before must be supplied together")
+        if expected_name is not None and created_before is not None:
+            cutoff = normalize_until(created_before)
+            if cutoff is None:
+                raise RuntimeError("created_before is not a valid ISO timestamp")
+            guest = self.guests.get(str(slot))
+            if guest is None:
+                if "pin" in self.slots.credentials(slot):
+                    raise RuntimeError("the slot still holds a PIN without a guest record")
+                return {"slot": slot, "revoked": False, "already_clear": True}
+            created = normalize_until(guest.get("created"))
+            if created is None:
+                raise RuntimeError("the guest creation time is unknown")
+            if created > cutoff:
+                return {"slot": slot, "revoked": False, "guest_changed": True}
+            if guest.get("name") != expected_name:
+                raise RuntimeError("the guest name no longer matches this revocation")
+            if not guest.get("revoking"):
+                guest["revoking"] = True
+                await self._async_save_guests()
+            try:
+                return await self._async_revoke_guest(slot, reason=reason)
+            except RuntimeError:
+                self._schedule_guest_check(slot, retry=True)
+                raise
+        return await self._async_revoke_guest(slot, reason=reason)
+
+    async def _async_revoke_guest(self, slot: int, *, reason: str) -> dict[str, Any]:
         """Clear a guest code now and forget the window.
 
         The lock comes first: the guest record is only dropped once the code is
@@ -1299,33 +1389,6 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._publish_snapshot()
         return {"slot": slot, "revoked": revoked is not None}
 
-    def _schedule_guest_expiry(self, slot: int, until: str) -> None:
-        """Clear the code when the window ends; a missed timer fires at startup."""
-        self._cancel_guest_timer(slot)
-        when = dt_util.parse_datetime(until)
-        if when is None:
-            return
-        delay = (when - dt_util.utcnow()).total_seconds()
-        if delay <= 0:
-            self.hass.async_create_task(self._async_expire_guest(slot))
-            return
-
-        async def _expire(_now: Any = None, guest_slot: int = slot) -> None:
-            try:
-                await self._async_expire_guest(guest_slot)
-            except Exception as err:  # noqa: BLE001
-                # The guest stays and the next start retries; a consumed timer
-                # must not hide a live code.
-                _LOGGER.warning(
-                    "Expiry of guest slot %s failed (retried at next start): %s",
-                    guest_slot,
-                    err,
-                )
-
-        # A coroutine callback: HassJob runs it on the event loop, where a
-        # plain lambda would call async_create_task from the wrong thread.
-        self._guest_unsubs[str(slot)] = async_call_later(self.hass, delay, _expire)
-
     def _cancel_guest_timer(self, slot: int) -> None:
         unsub = self._guest_unsubs.pop(str(slot), None)
         if unsub is not None:
@@ -1334,29 +1397,15 @@ class MirrorCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             except Exception:  # noqa: BLE001 - a dead unsubscribe is not an error
                 _LOGGER.debug("Guest timer unsubscribe failed", exc_info=True)
 
-    async def _async_expire_guest(self, slot: int) -> None:
-        guest = self.guests.get(str(slot))
-        if guest is None:
-            return
-        _LOGGER.info("Guest code on slot %s expired", slot)
-        await self.async_revoke_guest(slot, reason=GUEST_EXPIRED)
-
+    @_serialize_guest_change
     async def _async_resume_guests(self) -> None:
         """After a restart: expire what ended, re-apply schedules, re-arm timers."""
-        now = dt_util.utcnow()
-        for slot in expired_slots(self.guests, now):
-            await self._async_expire_guest(slot)
-        for key, guest in self.guests.items():
-            if not isinstance(guest, dict) or not str(key).isdigit():
-                continue
-            slot = int(key)
-            until = guest.get("until")
-            if until:
-                self._schedule_guest_expiry(slot, str(until))
-            if guest.get("kind") == "recurring":
-                # The lock may have gone through window edges while HA was down.
-                await self._apply_guest_state(slot)
-                self._schedule_guest_boundary(slot)
+        expired = expired_slots(self.guests, dt_util.utcnow())
+        for slot in expired:
+            await self._async_check_guest(slot)
+        for key in list(self.guests):
+            if key.isdigit() and int(key) not in expired:
+                await self._async_check_guest(int(key))
 
     # -- state ------------------------------------------------------------------
 

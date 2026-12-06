@@ -6,7 +6,7 @@ import importlib.util
 import pathlib
 import random
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 GUESTS_PATH = (
     pathlib.Path(__file__).resolve().parents[1]
@@ -123,3 +123,30 @@ class RecurringExpiryTest(unittest.TestCase):
             "7": {"kind": "recurring", "schedule": []},
         }
         self.assertEqual(guests.expired_slots(stored, now), [5])
+
+    def test_expiry_takes_precedence_over_the_next_weekly_edge(self) -> None:
+        expiry = NOW + timedelta(hours=1)
+        boundary = NOW + timedelta(hours=2)
+        self.assertEqual(guests.next_guest_check(expiry.isoformat(), boundary, NOW, retry=False),
+                         expiry)
+
+    def test_weekly_edge_can_come_first(self) -> None:
+        boundary = NOW + timedelta(hours=1)
+        expiry = NOW + timedelta(hours=2)
+        self.assertEqual(guests.next_guest_check(expiry.isoformat(), boundary, NOW, retry=False),
+                         boundary)
+
+    def test_paused_guest_still_expires(self) -> None:
+        expiry = NOW + timedelta(days=1)
+        self.assertEqual(guests.next_guest_check(expiry.isoformat(), None, NOW, retry=False),
+                         expiry)
+
+    def test_failed_clear_of_expired_code_retries_without_spinning(self) -> None:
+        expiry = NOW - timedelta(seconds=1)
+        self.assertEqual(guests.next_guest_check(expiry.isoformat(), None, NOW, retry=True),
+                         NOW + timedelta(minutes=1))
+
+    def test_retry_cannot_postpone_an_imminent_expiry(self) -> None:
+        expiry = NOW + timedelta(seconds=10)
+        self.assertEqual(guests.next_guest_check(expiry.isoformat(), None, NOW, retry=True),
+                         expiry)
